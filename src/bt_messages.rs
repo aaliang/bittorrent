@@ -1,191 +1,135 @@
-use std::mem::transmute;
+use anyhow::{Result, bail, ensure};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+
+pub const BLOCK: u32 = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    pub index: u32,
+    pub begin: u32,
+    pub length: u32,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Message {
-    //peer messages according to protocol
     KeepAlive,
     Choke,
     Unchoke,
     Interested,
     NotInterested,
-    Have {piece_index: u32},
-    Bitfield(Vec<u8>),
-    Request {index: u32, begin: u32, length: u32},
-    Piece {index: u32, begin: u32, block: Vec<u8>},
-    Cancel {index: u32, begin: u32, length: u32},
-    Port(u16)
+    Have(u32),
+    Bitfield(Bytes),
+    Request(Request),
+    Piece {
+        index: u32,
+        begin: u32,
+        block: Bytes,
+    },
+    Cancel(Request),
+    Port(u16),
 }
 
-//this is kind of lazy. but it also makes reading/writing Messages symmetrical...
-//yes it introduces branching but the overhead is not significant
-//this hardcoding isn't going to do me any favors... but the spec won't change
-//if i want to extend the protocol i'll come up with a generalizable version
 impl Message {
-    pub fn to_byte_array (&self) -> Vec<u8> {
+    /// Decode one payload after the length prefix has been removed.
+    pub fn decode(mut data: Bytes) -> Result<Self> {
+        if data.is_empty() {
+            return Ok(Self::KeepAlive);
+        }
+        let tag = data.get_u8();
+        Ok(match (tag, data.len()) {
+            (0, 0) => Self::Choke,
+            (1, 0) => Self::Unchoke,
+            (2, 0) => Self::Interested,
+            (3, 0) => Self::NotInterested,
+            (4, 4) => Self::Have(data.get_u32()),
+            (5, _) => Self::Bitfield(data),
+            (6 | 8, 12) => {
+                let req = Request {
+                    index: data.get_u32(),
+                    begin: data.get_u32(),
+                    length: data.get_u32(),
+                };
+                if tag == 6 {
+                    Self::Request(req)
+                } else {
+                    Self::Cancel(req)
+                }
+            }
+            (7, n) if n > 8 => {
+                ensure!(n <= 8 + BLOCK as usize, "oversized block");
+                Self::Piece {
+                    index: data.get_u32(),
+                    begin: data.get_u32(),
+                    block: data,
+                }
+            }
+            (9, 2) => Self::Port(data.get_u16()),
+            _ => bail!("invalid message {tag}"),
+        })
+    }
+    pub fn encode(&self) -> Bytes {
+        let mut out = BytesMut::new();
+        out.put_u32(0);
         match self {
-            &Message::Request{index: i, begin: b, length: l} => {
-                let mut fixed_part = vec![0, 0, 0, 13, 6];
-                let (i_b, b_b, l_b):([u8;4], [u8;4], [u8;4]) = unsafe {
-                    (transmute(i.to_be()),
-                     transmute(b.to_be()),
-                     transmute(l.to_be()))
-                };
-                fixed_part.extend(i_b.iter());
-                fixed_part.extend(b_b.iter());
-                fixed_part.extend(l_b.iter());
-                fixed_part
-            },
-            &Message::KeepAlive => {
-                vec![0, 0, 0, 0]
+            Self::KeepAlive => {}
+            Self::Choke => out.put_u8(0),
+            Self::Unchoke => out.put_u8(1),
+            Self::Interested => out.put_u8(2),
+            Self::NotInterested => out.put_u8(3),
+            Self::Have(i) => {
+                out.put_u8(4);
+                out.put_u32(*i);
             }
-            &Message::Choke => {
-                vec![0, 0, 0, 1, 0]
-            },
-            &Message::Unchoke => {
-                vec![0, 0, 0, 1, 1]
-            },
-            &Message::Interested => {
-                vec![0, 0, 0, 1, 2]
-            },
-            &Message::Have{piece_index: p} => {
-                let r: [u8; 4] = unsafe {transmute(p.to_be())};
-                vec![0, 0, 0, 5, 4, r[0], r[1], r[2], r[3]]
-            },
-            &Message::Bitfield(ref bitfield) => {
-                //there is no point for this
-                bitfield.to_owned()
-            },
-            &Message::Cancel{index: i, begin: b, length: l} => {
-                let mut fixed_part = vec![0, 0, 0, 13, 8];
-                let (i_b, b_b, l_b):([u8;4], [u8;4], [u8;4]) = unsafe {
-                    (transmute(i.to_be()),
-                     transmute(b.to_be()),
-                     transmute(l.to_be()))
-                };
-                fixed_part.extend(i_b.iter());
-                fixed_part.extend(b_b.iter());
-                fixed_part.extend(l_b.iter());
-                fixed_part
-            },
-            _ => {
-                vec![]
+            Self::Bitfield(bits) => {
+                out.put_u8(5);
+                out.extend_from_slice(bits);
             }
-
+            Self::Request(r) | Self::Cancel(r) => {
+                out.put_u8(if matches!(self, Self::Request(_)) {
+                    6
+                } else {
+                    8
+                });
+                out.put_u32(r.index);
+                out.put_u32(r.begin);
+                out.put_u32(r.length);
+            }
+            Self::Piece {
+                index,
+                begin,
+                block,
+            } => {
+                out.put_u8(7);
+                out.put_u32(*index);
+                out.put_u32(*begin);
+                out.extend_from_slice(block);
+            }
+            Self::Port(p) => {
+                out.put_u8(9);
+                out.put_u16(*p);
+            }
         }
+        let len = (out.len() - 4) as u32;
+        out[..4].copy_from_slice(&len.to_be_bytes());
+        out.freeze()
     }
-}
-
-/// Tries to decode a message according to the bittorrent protocol from a slice of bytes
-/// If it is not complete, it will return None
-/// If successful it will return a tuple enveloping the message in deserialized form and the number
-/// of bytes that it consumed. n.b. done immutably - the caller will need to advance the pointer
-///
-/// # Preconditions
-/// ```assert(bytes.len() > 3)```
-///
-pub fn try_decode (bytes: &[u8]) -> Option<(Message, usize)> {
-    //println!("tcp buffer: {:?}", bytes);
-    //yes there are some magic numbers floating around in here... but they're byte manipulations
-    let rest = &bytes[4..];
-    match u8_4_to_u32(&bytes[0..4]) as usize {
-        0 => Some((Message::KeepAlive, 4)),
-        len => { //len is inclusive of the id byte
-            let message_type = match rest.first() {
-                None => return None,
-                Some(a) => a
-            };
-            let message = match *message_type {
-                _ if len > rest.len() => return None, //the entire envelope is not here yet
-                0 => Message::Choke,
-                1 => Message::Unchoke,
-                2 => Message::Interested,
-                3 => Message::NotInterested,
-                4 => Message::Have{piece_index: u8_4_to_u32(&rest[1..5])},
-                5 => Message::Bitfield((&rest[1..len as usize]).to_owned()),
-                6 => {
-                    let index = u8_4_to_u32(&rest[1..5]);
-                    let begin = u8_4_to_u32(&rest[5..9]);
-                    let length = u8_4_to_u32(&rest[9..13]);
-                    Message::Request{index: index, begin: begin, length: length}
-                },
-                7 => {
-                    let index = u8_4_to_u32(&rest[1..5]);
-                    let begin = u8_4_to_u32(&rest[5..9]);
-                    let block = (&rest[9..len as usize]).to_owned();
-                    Message::Piece{index: index, begin: begin, block: block}
-                },
-                8  => {
-                    let index = u8_4_to_u32(&rest[1..5]);
-                    let begin = u8_4_to_u32(&rest[5..9]);
-                    let length = u8_4_to_u32(&rest[9..13]);
-                    Message::Cancel{index: index, begin: begin, length: length}
-                },
-                9 => Message::Port(u8_2_to_u16(&rest[1..3])),
-                _ => return None
-            };
-
-            //successfully consume the len + the 4 byte length value
-            Some((message, len + 4))
-
-        }
-    }
-}
-
-//this is relatively unsafe
-fn u8_2_to_u16 (bytes: &[u8]) -> u16 {
-    (bytes[1] as u16 | (bytes[0] as u16) << 8)
-}
-
-fn u8_4_to_u32 (bytes: &[u8]) -> u32 {
-    (bytes[3] as u32
-        | ((bytes[2] as u32) << 8)
-        | ((bytes[1] as u32) << 16)
-        | ((bytes[0] as u32) << 24))
 }
 
 #[test]
-fn test_have_message () {
-    let a_message = Message::Have{piece_index: 400};
-
-    let a = a_message.to_byte_array();
-
-    assert_eq!(a, vec![0, 0, 0, 5, 4, 0, 0, 1, 144]);
-
-    let (message, _) = try_decode(&a).unwrap();
-
-    assert_eq!(message, a_message);
-}
-
-#[test]
-fn test_request_message () {
-    let a_message = Message::Request{index: 3, begin: 257, length: 1799};
-    let a = a_message.to_byte_array();
-
-    assert_eq!(a, vec![0, 0, 0, 13, 6, 0, 0, 0, 3, 0, 0, 1, 1, 0, 0, 7, 7]);
-
-    let (message, _) = try_decode(&a).unwrap();
-
-    assert_eq!(message, a_message);
-}
-
-/*#[test]
-fn test_decode () {
-    use std::io::{Result, Read};
-
-    struct MockStream;
-
-    impl Read for MockStream {
-        fn read (&mut self, buf: &mut [u8]) -> Result<usize> {
-            buf[0] = 0;
-            buf[1] = 0;
-            buf[2] = 0;
-            buf[3] = 0;
-            Ok(4)
-        }
+fn wire_examples() {
+    for (msg, expected) in [
+        (Message::Have(400), vec![0, 0, 0, 5, 4, 0, 0, 1, 144]),
+        (
+            Message::Request(Request {
+                index: 3,
+                begin: 257,
+                length: 1799,
+            }),
+            vec![0, 0, 0, 13, 6, 0, 0, 0, 3, 0, 0, 1, 1, 0, 0, 7, 7],
+        ),
+    ] {
+        assert_eq!(msg.encode(), expected);
+        assert_eq!(Message::decode(msg.encode().slice(4..)).unwrap(), msg);
     }
-
-    let mut stream = MockStream;
-    let mut buf = [1; 4];
-    stream.read(&mut buf);
-    try_decode(&buf);
-}*/
+    assert!(Message::decode(Bytes::from_static(&[7, 0])).is_err());
+}

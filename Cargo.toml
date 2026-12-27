@@ -1,22 +1,23 @@
+[workspace]
+members = ["src/bencode"]
+resolver = "3"
+
 [package]
 name = "bittorrent"
-version = "0.1.0"
-authors = ["aliang <aliang2344@gmail.com>"]
+version = "0.2.0"
+edition = "2024"
 
 [dependencies]
-rust-crypto = "0.2"
-rand = "0.3"
-url = "0.2"
-hyper = "0.6"
-time = "0.1"
+anyhow = "1"
+bencode = { path = "src/bencode" }
+bytes = "1"
+futures-util = "0.3"
+percent-encoding = "2"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha1 = "0.10"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "time", "sync"] }
+tokio-util = { version = "0.7", features = ["codec"] }
 
-[dependencies.bencode]
-path = "src/bencode"
-
-[[bin]]
-name = "main"
-src = "src/main.rs"
-
-[[bin]]
-name = "bt_messages"
-src = "src/bt_messages.rs"
+[dev-dependencies]
+tempfile = "3"
