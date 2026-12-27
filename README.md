@@ -32,3 +32,21 @@ cargo test --workspace --locked
 ```
 
 Tests use the historical Ubuntu metadata fixture and a loopback tracker and peer; no public swarm is required.
+
+### Smoke test with Transmission
+
+If you have Rust, Python 3.9+, `transmission-daemon` and `transmission-create` on your `PATH`:
+
+```sh
+cargo build --locked
+python3 tests/transmission_smoke.py ./target/debug/bittorrent
+```
+
+Or run from the repo root with Docker, without installing Rust or Transmission on the host:
+
+```sh
+docker run --rm -v "$PWD:/app:ro" -w /app -e CARGO_TARGET_DIR=/tmp/target rust:slim \
+  sh -ec 'apt-get update; apt-get install -y --no-install-recommends python3 transmission-daemon transmission-cli; cargo build --locked; python3 tests/transmission_smoke.py /tmp/target/debug/bittorrent'
+```
+
+The script generates a private torrent, waits for Transmission to announce to a loopback tracker, downloads with our CLI, and compares the two files byte-for-byte. Look for `Verified 524301 bytes from Transmission`. The script stops its daemon and removes its temporary files when it exits.
