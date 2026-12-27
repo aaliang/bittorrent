@@ -1,120 +1,56 @@
-use std::collections::HashMap;
-use std::str;
-use crypto::sha1::Sha1;
-use crypto::digest::Digest;
-use bencode::{Bencode, TypedMethods, BencodeToString};
+use anyhow::{Context, Result, ensure};
+use bencode::Bencode;
+use sha1::{Digest, Sha1};
 
-#[derive(Clone, Debug)]
-pub struct SingleFileInfo {
-    length: i64,
-    md5sum: Option<Vec<u8>>
-}
-
-#[derive(Clone, Debug)]
-pub struct FileInfo {
-    length: i64,
-    md5sum: Option<Vec<u8>>,
-    path: Vec<String>
-}
-
-#[derive(Clone, Debug)]
-pub struct MultiFileInfo {
-    files: Vec<FileInfo>
-}
-
-#[derive(Clone, Debug)]
-pub enum FileMode {
-    SingleFile(SingleFileInfo),
-    MultiFile(MultiFileInfo)
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Metadata {
     pub announce: String,
+    pub name: String,
     pub info_hash: [u8; 20],
-    name: String,
-    pub piece_length: i64,
-    pub pieces: Vec<u8>,
-    mode_info: FileMode,
+    pub length: u64,
+    pub multi_file: bool,
+    pub piece_length: u32,
+    pub hashes: Vec<[u8; 20]>,
 }
 
 impl Metadata {
-    pub fn get_total_length (&self) -> u32 {
-        let len = match self.mode_info {
-            FileMode::SingleFile(ref sf) => sf.length,
-            FileMode::MultiFile(ref mf) => mf.files.iter().fold(0, |a:i64, b:&FileInfo| a + b.length)
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let root = bencode::decode(bytes)?;
+        let info = root.field("info")?;
+        let files = info.get("files");
+        let length = if let Some(files) = files {
+            ensure!(info.get("length").is_none(), "ambiguous file mode");
+            let Bencode::List(list) = &files.kind else {
+                anyhow::bail!("expected file list")
+            };
+            let mut total = 0u64;
+            for file in list {
+                total = total
+                    .checked_add(file.field("length")?.unsigned()?)
+                    .context("torrent length overflow")?;
+            }
+            total
+        } else {
+            info.field("length")?.unsigned()?
         };
-        len as u32
-    }
-}
-
-fn to_file_list (list: &Vec<Bencode>) -> Option<Vec<FileInfo>> {
-    //TODO: figure out how exception handling works
-    Some(list.iter().map(|item| {
-        match item {
-            &Bencode::Dict(ref hm) => {
-                let path_list_bencode = hm.get_list("path")
-                                          .unwrap_or_else(||panic!("unable to get key path"))
-                                          .iter()
-                                          .map(|x| match x {
-                                                    &Bencode::ByteString(ref path) => {
-                                                        //path.to_string(),
-                                                        match str::from_utf8(path) {
-                                                            Ok(v) => v.to_string(),
-                                                            Err(e) => panic!("Invalid UTF-8 sequence: {}", e),
-                                                        }
-                                                    }
-                                                    _ => panic!("unexpected type")
-                                          }).collect::<Vec<String>>();
-                FileInfo {
-                    length: hm.get_int("length").unwrap_or_else(|| panic!("no length in file")),
-                    md5sum: hm.get_owned_string("md5sum"),
-                    path: path_list_bencode
-                }
-            },
-            _ => panic!("not a bencode list of dicts")
-        }
-    }).collect::<Vec<FileInfo>>())
-}
-
-pub trait MetadataDict {
-    fn to_metadata (&self) -> Option<Metadata>;
-}
-
-impl MetadataDict for HashMap<String, Bencode> {
-    /// Extracts information from this HashMap into a Metadata instance, if valid. Currently if it
-    /// is invalid, it will just throw a runtime exception
-    fn to_metadata (&self) -> Option<Metadata> {
-        let announce = self.get_string("announce").unwrap_or_else(||panic!("no key found for announce"));
-        let info_dict = self.get_dict("info").unwrap_or_else(||panic!("no key found for info")).to_owned();
-        let mut sha = Sha1::new();
-        let info_as_text = Bencode::Dict(info_dict.clone()).to_bencode_string();
-        // println!("info_dict: {}", info_as_text);
-        sha.input(&Bencode::Dict(info_dict.clone()).to_bencode_string());
-        let mut info_hash:[u8; 20] = [0; 20];
-        let _ = sha.result(&mut info_hash);
-
-        println!("info_hash: {:?}", info_hash);
-
-        let mode_info = match info_dict.get_list("files") {
-            Some(flist) => {
-                FileMode::MultiFile(MultiFileInfo {
-                    files: to_file_list(flist).unwrap_or_else(|| panic!("unable to deserialize filelist"))
-                })
-            },
-            None => FileMode::SingleFile(SingleFileInfo {
-                length: info_dict.get_int("length").unwrap_or_else(||panic!("no key found for length")),
-                md5sum: info_dict.get_owned_string("md5sum")})
-        };
-
-        //for now only handle single file mode
-        Some(Metadata {
-            announce: str::from_utf8(&announce).unwrap().to_string(),
-            info_hash: info_hash,
-            piece_length: info_dict.get_int("piece length").unwrap_or_else(||panic!("no key found for piece length")),
-            pieces: info_dict.get_owned_string("pieces").unwrap(),
-            name: str::from_utf8(info_dict.get_string("name").unwrap_or_else(||panic!("no key found for name"))).unwrap().to_string(),
-            mode_info: mode_info
+        let piece_length = info.field("piece length")?.unsigned()?;
+        ensure!(
+            (1..=64 * 1024 * 1024).contains(&piece_length),
+            "unsupported piece length"
+        );
+        let (pieces, trailing) = info.field("pieces")?.bytes()?.as_chunks::<20>();
+        ensure!(
+            trailing.is_empty() && pieces.len() as u64 == length.div_ceil(piece_length),
+            "wrong piece hash count"
+        );
+        Ok(Self {
+            announce: std::str::from_utf8(root.field("announce")?.bytes()?)?.into(),
+            name: std::str::from_utf8(info.field("name")?.bytes()?)?.into(),
+            info_hash: Sha1::digest(info.raw).into(),
+            length,
+            multi_file: files.is_some(),
+            piece_length: piece_length as u32,
+            hashes: pieces.to_vec(),
         })
     }
 }

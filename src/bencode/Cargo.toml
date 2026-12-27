@@ -1,11 +1,10 @@
 [package]
 name = "bencode"
-version = "0.0.1"
-authors = ["aliang2344@gmail.com"]
-
-[dependencies]
-"combine" = "1.0"
+version = "0.2.0"
+edition = "2024"
 
 [lib]
-name = "bencode"
 path = "bencode.rs"
+
+[dependencies]
+anyhow = "1"
